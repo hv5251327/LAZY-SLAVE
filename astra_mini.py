@@ -140,7 +140,18 @@ except Exception as _sd_err:
     print(f"  [!] sounddevice/PortAudio unavailable ({_sd_err})")
     print("  [!] Mic will NOT work. Install: pip install sounddevice "
           "(needs PortAudio - comes with the Windows wheel)")
-from PIL import Image
+# PIL is only needed during OCR / vision / screenshots (never at startup).
+# Wrap it in a lazy proxy so the import happens only on first use.
+class _LazyPILImage:
+    _mod = None
+    def _load(self):
+        if self._mod is None:
+            from PIL import Image as _I
+            self.__class__._mod = _I
+        return self._mod
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+Image = _LazyPILImage()
 
 print(f"[*] Core imports: {time.time() - _T_START:.1f}s")
 
@@ -219,7 +230,6 @@ try:
             _shcore.SetProcessDpiAwareness.restype = ctypes.c_long
             _shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
             _shcore.SetProcessDpiAwareness(2)
-            print("  [*] DPI awareness: per-monitor")
         else:
             raise Exception("no shcore")
     except Exception:
@@ -227,7 +237,6 @@ try:
             _user32.SetProcessDPIAware.restype = wintypes.BOOL
             _user32.SetProcessDPIAware.argtypes = []
             _user32.SetProcessDPIAware()
-            print("  [*] DPI awareness: system")
         except Exception as _e:
             print(f"  [!] DPI awareness failed: {_e}")
 
@@ -893,7 +902,7 @@ APP_MAP = {
     "terminal":        ("start", "wt"),
     "powershell":      ("run", "powershell.exe"),
     "task manager":    ("run", "taskmgr.exe"),
-    "settings":        ("startfile", "ms-settings:"),
+    "settings":        ("shell", "start ms-settings:"),
     "control panel":   ("run", "control.exe"),
     "paint":           ("run", "mspaint.exe"),
     "snipping tool":   ("start", "snippingtool"),
@@ -908,6 +917,28 @@ APP_MAP = {
     "gmail":           ("url", "https://mail.google.com"),
     "google":          ("url", "https://www.google.com"),
     "github":          ("url", "https://github.com"),
+    # extra aliases users commonly say
+    "file manager":    ("run", "explorer.exe"),
+    "my files":        ("run", "explorer.exe"),
+    "my computer":     ("run", "explorer.exe"),
+    "my pc":           ("run", "explorer.exe"),
+    "this pc":         ("run", "explorer.exe"),
+    "documents":       ("run", "explorer.exe"),
+    "downloads":       ("run", "explorer.exe"),
+    "pictures":        ("run", "explorer.exe"),
+    "recycle bin":     ("shell", "start shell:RecycleBinFolder"),
+    "lock screen":     ("shell", "rundll32.exe user32.dll,LockWorkStation"),
+    "lock":            ("shell", "rundll32.exe user32.dll,LockWorkStation"),
+    "sleep pc":        ("shell", "rundll32.exe powrprof.dll,SetSuspendState 0,1,0"),
+    "vs code":         ("start", "code"),
+    "vscode":          ("start", "code"),
+    "visual studio code": ("start", "code"),
+    "winamp":          ("start", "winamp"),
+    "zoom":            ("start", "zoom"),
+    "teams":           ("start", "teams"),
+    "microsoft teams": ("start", "teams"),
+    "outlook":         ("start", "outlook"),
+    "skype":           ("start", "skype"),
 }
 
 ORDINALS = {
@@ -1035,7 +1066,8 @@ def get_mic_settings():
         return 1, 44100, 0
 
 
-MIC_CHANNELS, MIC_SAMPLE_RATE, MIC_DEVICE_IDX = get_mic_settings()
+# Mic settings are initialised in main() so startup is instant.
+MIC_CHANNELS, MIC_SAMPLE_RATE, MIC_DEVICE_IDX = 1, 44100, 0  # defaults
 
 NOISE_FLOOR = 300
 SILENCE_MULT = 1.4        # was 1.6 - wakes on quieter speech
@@ -2827,6 +2859,12 @@ def normalize_command(text):
     t = t.replace(" good enough ", " stop ")
 
     # ---- Search synonyms ----
+    t = t.replace(" take me to ", " go to ")
+    # ---- bring me <direction> -> move <direction> ----
+    t = re.sub(r'\bbring\s+me\s+(right|left|up|down)\b', r' move \1 ', t)
+    t = t.replace(" bring me to ", " go to ")
+    t = t.replace(" send me to ", " go to ")
+    t = t.replace(" navigate me to ", " go to ")
     t = t.replace(" look for ", " search for ")
     t = t.replace(" find info on ", " search for ")
     t = t.replace(" find me ", " search for ")
@@ -2834,6 +2872,10 @@ def normalize_command(text):
 
     # ---- Navigation ----
     t = t.replace(" previous page ", " go back ")
+    t = t.replace(" go back one page ", " go back ")
+    t = t.replace(" go to the previous page ", " go back ")
+    t = t.replace(" open a new window ", " new window ")
+    t = t.replace(" open new window ", " new window ")
     t = t.replace(" last page ", " go back ")
     t = t.replace(" undo navigation ", " go back ")
 
@@ -2844,6 +2886,11 @@ def normalize_command(text):
     t = t.replace(" print screen ", " screenshot ")
 
     # ---- Tabs ----
+    t = t.replace(" open new tab ", " new tab ")
+    t = t.replace(" open a new tab ", " new tab ")
+    t = t.replace(" create a tab ", " new tab ")
+    t = t.replace(" create a new tab ", " new tab ")
+    t = t.replace(" make a new tab ", " new tab ")
     t = t.replace(" fresh tab ", " new tab ")
     t = t.replace(" another tab ", " new tab ")
     t = t.replace(" open a tab ", " new tab ")
@@ -2851,6 +2898,16 @@ def normalize_command(text):
 
     # ---- Keyboard synonyms ----
     t = t.replace(" hit enter ", " press enter ")
+    t = t.replace(" enter key ", " press enter ")
+    t = t.replace(" press the enter key ", " press enter ")
+    t = t.replace(" press the escape key ", " press escape ")
+    t = t.replace(" close dialog box ", " press escape ")
+    t = t.replace(" dismiss dialog ", " press escape ")
+    t = t.replace(" copy that ", " press ctrl c ")
+    t = t.replace(" paste that ", " press ctrl v ")
+    t = t.replace(" cut that ", " press ctrl x ")
+    t = t.replace(" undo that ", " press ctrl z ")
+    t = t.replace(" redo that ", " press ctrl y ")
     t = t.replace(" hit return ", " press enter ")
     t = t.replace(" submit ", " press enter ")
     t = t.replace(" confirm ", " press enter ")
@@ -2920,6 +2977,9 @@ def normalize_command(text):
     t = t.replace(" make it fullscreen ", " fullscreen ")
     t = t.replace(" make this fullscreen ", " fullscreen ")
     t = t.replace(" go fullscreen ", " fullscreen ")
+    t = t.replace(" turn fullscreen on ", " fullscreen ")
+    t = t.replace(" put it in fullscreen ", " fullscreen ")
+    t = t.replace(" make fullscreen ", " fullscreen ")
     t = t.replace(" enter fullscreen ", " fullscreen ")
     t = t.replace(" get out of fullscreen ", " fullscreen ")
 
@@ -2929,15 +2989,20 @@ def normalize_command(text):
     t = t.replace(" kick off ", " open ")
     t = t.replace(" spin up ", " open ")
     t = t.replace(" get me ", " open ")
-    t = t.replace(" bring me ", " open ")
-    t = t.replace(" show me ", " open ")
     t = t.replace(" pop up ", " open ")
     t = t.replace(" call up ", " open ")
+    t = t.replace(" show me how to open ", " open ")
 
     # Close variants
     t = t.replace(" kill ", " close ")
     t = t.replace(" quit ", " close ")
     t = t.replace(" close out of ", " close ")
+    t = t.replace(" shut this ", " close this ")
+    t = t.replace(" shut it ", " close this ")
+    t = t.replace(" exit this ", " close this ")
+    t = t.replace(" exit out ", " close this ")
+    t = t.replace(" close the app ", " close this ")
+    t = t.replace(" close application ", " close this ")
     t = t.replace(" close out ", " close ")
     t = t.replace(" get rid of ", " close ")
     t = t.replace(" trash ", " close ")
@@ -2950,6 +3015,12 @@ def normalize_command(text):
     t = t.replace(" turn the music down ", " volume down ")
     t = t.replace(" turn the sound down ", " volume down ")
     t = t.replace(" turn the audio down ", " volume down ")
+    t = t.replace(" volume up please ", " volume up ")
+    t = t.replace(" volume down please ", " volume down ")
+    t = t.replace(" pump up the volume ", " volume up ")
+    t = t.replace(" turn volume to max ", " volume up ")
+    t = t.replace(" volume to max ", " volume up ")
+    t = t.replace(" volume to zero ", " volume down ")
     t = t.replace(" crank up the volume ", " volume up ")
     t = t.replace(" crank the volume up ", " volume up ")
     t = t.replace(" put the volume up ", " volume up ")
@@ -2986,6 +3057,12 @@ def normalize_command(text):
     t = t.replace(" resume the music ", " play ")
 
     # Scroll variants
+    t = t.replace(" scroll all the way down ", " scroll down a lot ")
+    t = t.replace(" scroll all the way up ", " scroll up a lot ")
+    t = t.replace(" scroll way down ", " scroll down a lot ")
+    t = t.replace(" scroll way up ", " scroll up a lot ")
+    t = t.replace(" scroll all the way to the bottom ", " scroll down a lot ")
+    t = t.replace(" scroll all the way to the top ", " scroll up a lot ")
     t = t.replace(" further down ", " scroll down ")
     t = t.replace(" further up ", " scroll up ")
     t = t.replace(" go lower ", " scroll down ")
@@ -3001,16 +3078,27 @@ def normalize_command(text):
 
     # Typing variants
     t = t.replace(" type out ", " type ")
+    t = t.replace(" enter text ", " type ")
+    t = t.replace(" input text ", " type ")
+    t = t.replace(" write the text ", " type ")
+    t = t.replace(" write the word ", " type ")
     t = t.replace(" write out ", " type ")
     t = t.replace(" key in ", " type ")
 
     # Search variants
     t = t.replace(" ask google for ", " google ")
+    t = t.replace(" search google for ", " google ")
+    t = t.replace(" search on google for ", " google ")
+    t = t.replace(" search on youtube for ", " search youtube for ")
+    t = t.replace(" search youtube ", " search youtube for ")
     t = t.replace(" let me google ", " google ")
     t = t.replace(" look up ", " search for ")     # also handled earlier; belt+braces
 
     # Window listing variants
     t = t.replace(" show my windows ", " list windows ")
+    t = t.replace(" list all windows ", " list windows ")
+    t = t.replace(" show all open windows ", " list windows ")
+    t = t.replace(" what apps are open ", " list windows ")
     t = t.replace(" what do i have open ", " list windows ")
     t = t.replace(" which windows are open ", " list windows ")
 
@@ -3834,7 +3922,8 @@ def _parse_command_impl(t, text=None, use_fallback=True):
         return {"action": "fullscreen", "target": ""}
 
     # ---- Scroll (must say scroll + direction) ----
-    scroll_match = re.search(r"\bscroll(?:ing)?\s+(up|down|top|bottom)\b", t)
+    scroll_match = re.search(
+        r"\bscroll(?:ing)?(?:\s+(?:a\s+(?:little|lot|bit)|way|really|very|quite|slowly|fast|more|further|down\s+here|up\s+here))*\s+(up|down|top|bottom)\b", t)
     if scroll_match:
         direction = scroll_match.group(1)
         scroll_amount = 10
@@ -4037,12 +4126,16 @@ def _parse_command_impl(t, text=None, use_fallback=True):
             return {"action": "smart_search", "target": query}
 
     # ---- Window / misc ----
+    if t.strip() in ("close", "close it", "close current",
+                      "close the window", "close window"):
+        return {"action": "close_app", "target": ""}
     if "close" in t and ("this" in t or "window" in t):
         return {"action": "close_app", "target": ""}
     if "minimize" in t:     return {"action": "minimize_current", "target": ""}
     if "maximize" in t:     return {"action": "maximize_current", "target": ""}
     if "screenshot" in t:   return {"action": "screenshot", "target": ""}
     if "new tab" in t:      return {"action": "new_tab", "target": ""}
+    if "new window" in t:   return {"action": "new_window", "target": ""}
 
     m = re.match(r"(?:press|hit|tap)\s+(?:the\s+)?(.+?)(?:\s+key)?$", t)
     if m:
@@ -4122,7 +4215,9 @@ def open_app(name):
     if app in APP_MAP:
         method, target = APP_MAP[app]
         try:
-            if method == "startfile":
+            if method == "shell":
+                subprocess.Popen(target, shell=True)
+            elif method == "startfile":
                 os.startfile(target)
             elif method == "run":
                 subprocess.Popen([target])
@@ -4141,11 +4236,11 @@ def open_app(name):
 
     speak(f"Searching for {name}")
     pyautogui.press("win")
-    time.sleep(0.8)
+    time.sleep(0.5)
     pyautogui.typewrite(name, interval=0.02)
-    time.sleep(1.1)
+    time.sleep(0.65)
     pyautogui.press("enter")
-    time.sleep(0.3)
+    time.sleep(0.2)
     speak("Done.")
 
 
@@ -4430,9 +4525,9 @@ def smart_open(target):
 
     speak(f"Searching Windows for {target}")
     pyautogui.press("win")
-    time.sleep(0.8)
+    time.sleep(0.5)
     pyautogui.typewrite(target, interval=0.03)
-    time.sleep(1.2)
+    time.sleep(0.8)
     pyautogui.press("enter")
 
 
@@ -4777,6 +4872,7 @@ def execute(intent):
         "close_app":         close_win,
         "close_tab":         close_tab,
         "new_tab":           new_tab,
+        "new_window":        lambda: pyautogui.hotkey("ctrl", "n"),
         "press_key":         lambda: press_key(target),
         "press_key_combo":   lambda: press_key_combo(target),
         "press_key_repeat":  lambda: press_key_repeat(target, intent.get("times", 1)),
@@ -4807,7 +4903,7 @@ def execute(intent):
 # =============================================================
 BANNER = r"""
   ================================================
-       ROLEX - Voice Screen Agent  (v3.1 fixed)
+       ROLEX - Voice Screen Agent  (v3.2 bugfixed)
   ================================================
 
    WAKE:     Say "Rolex" (while sleeping, wakes it up)
@@ -4846,6 +4942,7 @@ def _prewarm():
     """Background warm-up: heavy imports happen OFF the startup path."""
     try:
         _ = (pyautogui.FAILSAFE, np.float32)   # forces both modules to import
+        from PIL import Image as _pil_check; del _pil_check  # PIL warm-up
         print(f"[*] Libraries ready: {time.time() - _T_START:.1f}s (background)")
     except Exception:
         pass
@@ -4937,6 +5034,8 @@ def main():
     threading.Thread(target=_prewarm, daemon=True).start()   # imports/redis/ollama in background
     banner()
 
+    global MIC_CHANNELS, MIC_SAMPLE_RATE, MIC_DEVICE_IDX
+    MIC_CHANNELS, MIC_SAMPLE_RATE, MIC_DEVICE_IDX = get_mic_settings()
     calibrate_noise_floor(0.3)
 
     try:
@@ -5004,7 +5103,7 @@ def main():
                     time.sleep(0.2)
                     continue
                 print("\n  [ACTIVE] Listening for command...")
-                text = listen(timeout=15)
+                text = listen(timeout=10)
 
                 sleep_timeout = get_auto_sleep_timeout()
                 if not text:

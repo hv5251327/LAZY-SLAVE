@@ -21,17 +21,22 @@ VOSK_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
 VOSK_DIR = os.path.join(HERE, "vosk-model-small-en-in-0.4")
 
 CORE = ["numpy", "Pillow", "SpeechRecognition", "sounddevice",
-        "pyautogui", "pyttsx3", "requests"]
-WIN_ONLY = ["pywin32"]
-OPTIONAL = ["winocr", "pocketsphinx", "vosk", "redis"]
+        "pyautogui", "pyttsx3", "requests", "psutil"]
+WIN_ONLY = ["pywin32", "winocr"]
+OPTIONAL = ["pocketsphinx", "vosk", "redis"]
+
+PIP_NAMES = {"speech_recognition": "SpeechRecognition", "PIL": "Pillow",
+             "win32api": "pywin32"}
 
 
 def pip_install(*packages):
     cmd = [sys.executable, "-m", "pip", "install", *packages]
     print("  $ " + " ".join(cmd))
     try:
-        subprocess.run(cmd, check=False, timeout=600)
-        return True
+        result = subprocess.run(cmd, check=False, timeout=600)
+        if result.returncode != 0:
+            print(f"  [!] pip exited with code {result.returncode}")
+        return result.returncode == 0
     except Exception as e:
         print(f"  [!] pip failed: {e}")
         return False
@@ -43,7 +48,7 @@ def probe(label, mod, pip_name=None):
         print(f"  [  ok  ] {label}")
         return True
     except Exception:
-        print(f"  [MISSING] {label:44s} -> pip install {pip_name or mod}")
+        print(f"  [MISSING] {label:44s} -> pip install {pip_name or PIP_NAMES.get(mod, mod)}")
         return False
 
 
@@ -56,6 +61,7 @@ def check_only():
         ("sounddevice (mic)", "sounddevice"),
         ("pyautogui", "pyautogui"),
         ("pyttsx3 (SAPI voice)", "pyttsx3"),
+        ("psutil (window/process names)", "psutil"),
     ]:
         probe(label, mod)
     if sys.platform == "win32":
@@ -131,11 +137,7 @@ def main():
     if "--with-vosk" in sys.argv or "--all" in sys.argv:
         install_vosk()
 
-    # First-run: make sure the config file exists (it is auto-created on first run too)
-    config = os.path.join(HERE, "rolex.config.ini")
-    if not os.path.exists(config):
-        print("\n  [i] rolex.config.ini will be created on first run -")
-        print("      edit stt_language / stt_engine / auto_sleep_seconds there.")
+    print("\n  [i] Settings: environment variables ROLEX_STT_LANGUAGE and ROLEX_STT_ENGINE")
 
     print()
     check_only()

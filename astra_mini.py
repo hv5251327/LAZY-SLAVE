@@ -1386,6 +1386,21 @@ _stt_fail_streak = {"n": 0}
 _sphinx_hint_shown = {"done": False}
 
 
+VOSK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "vosk-model-small-en-in-0.4")
+_vosk_model = None
+
+
+def _vosk_transcribe(pcm16k):
+    global _vosk_model
+    import vosk
+    if _vosk_model is None:
+        _vosk_model = vosk.Model(VOSK_DIR)
+    r = vosk.KaldiRecognizer(_vosk_model, 16000)
+    r.AcceptWaveform(pcm16k)
+    return json.loads(r.FinalResult()).get("text", "")
+
+
 def transcribe(audio):
     if _sr_module is None:
         print("  [!] speech_recognition missing: pip install SpeechRecognition")
@@ -1400,6 +1415,8 @@ def transcribe(audio):
     engines = []
     if STT_ENGINE in ("auto", "google"):
         engines.append("google")
+    if STT_ENGINE == "vosk" or (STT_ENGINE == "auto" and os.path.isdir(VOSK_DIR)):
+        engines.append("vosk")
     if STT_ENGINE in ("auto", "sphinx"):
         engines.append("sphinx")
 
@@ -1407,6 +1424,8 @@ def transcribe(audio):
         try:
             if engine == "google":
                 text = rec.recognize_google(data, language=STT_LANGUAGE)
+            elif engine == "vosk":
+                text = _vosk_transcribe(data.get_raw_data())
             else:
                 text = rec.recognize_sphinx(data)   # 100% offline
         except _sr_module.UnknownValueError:
@@ -1760,7 +1779,7 @@ def is_exit(text):
     if not rest:
         return False
     core = _core_words(rest)
-    if core in ("exit", "quit", "shutdown", "shut down", "terminate", "goodbye",
+    if core in ("close", "exit", "quit", "shutdown", "shut down", "terminate", "goodbye",
                 "bye", "kill yourself", "close yourself", "turn off", "power off",
                 "stop forever", "die", "shut yourself down"):
         return True
@@ -2909,9 +2928,9 @@ def normalize_command(text):
     t = t.replace(" undo that ", " press ctrl z ")
     t = t.replace(" redo that ", " press ctrl y ")
     t = t.replace(" hit return ", " press enter ")
-    t = t.replace(" submit ", " press enter ")
-    t = t.replace(" confirm ", " press enter ")
-    t = t.replace(" dismiss ", " press escape ")
+    t = re.sub(r"^\s*submit\s*$", " press enter ", t)
+    t = re.sub(r"^\s*confirm\s*$", " press enter ", t)
+    t = re.sub(r"^\s*dismiss\s*$", " press escape ", t)
     t = t.replace(" close dialog ", " press escape ")
     t = t.replace(" push ", " press ")
     t = t.replace(" smash ", " press ")
@@ -3292,14 +3311,12 @@ def execute_plan(steps, user_text=""):
             msg = step.get("message", "Should I continue?")
             speak(msg, wait=True)
             response = listen(timeout=8)
-            if response:
-                r = response.lower()
-                if any(w in r for w in ["no", "stop", "cancel", "quit", "abort", "don't"]):
-                    speak("Stopping here")
-                    return
-                if any(w in r for w in ["skip", "next", "pass"]):
-                    speak("Skipping")
-                    continue
+            if re.search(r"\b(skip|next|pass)\b", (response or "").lower()):
+                speak("Skipping")
+                continue
+            if not is_yes(response):      # silence also stops
+                speak("Stopping here")
+                return
             continue
 
         if step["type"] == "command":
@@ -3555,7 +3572,60 @@ def parse_number_words(text):
 # =============================================================
 #  parse_command
 # =============================================================
+_DICTATION = re.compile(r"^(?:type out|type|write out|write|key in|enter text)\s+(.+)$", re.I)
+_SEARCH = re.compile(r"^(search youtube for|search google for|google|search for|search|look up)\s+(.+)$", re.I)
+_CLICK = re.compile(r"^(?:click on|click|tap on|tap|select)\s+(?:the\s+)?(.+)$", re.I)
+_POLITE = re.compile(r"^(?:(?:hey|please|kindly|can you|could you|would you|will you)\s+)+", re.I)
+
+
+def is_dictation(text):
+    t = _POLITE.sub("", text.strip())
+    return bool(_DICTATION.match(t) or _SEARCH.match(t))
+
+
+def parse_verbatim(text):
+    """Commands whose words must NOT be rewritten by normalize_command."""
+    t = _POLITE.sub("", text.strip())
+    m = _DICTATION.match(t)
+    if m:
+        return {"action": "type_text", "target": m.group(1)}
+    chained = re.search(r"\bthen\b|\band\s+(?:open|close|click|press|type)\b", t, re.I)
+    m = _SEARCH.match(t)
+    if m and not chained:
+        verb, q = m.group(1).lower(), m.group(2)
+        low = q.lower()
+        if verb == "search youtube for":
+            return {"action": "search_youtube", "target": q}
+        if verb in ("google", "search google for"):
+            return {"action": "google_search", "target": q}
+        site = re.search(r"\s+(?:on|in)\s+(\S+(?:\s+explorer)?)$", low)
+        if site and site.group(1) == "youtube":
+            return {"action": "search_youtube", "target": q[:site.start()]}
+        if not (site and (site.group(1) in APP_MAP or site.group(1) in ("google", "amazon", "netflix"))):
+            return {"action": "smart_search", "target": q}
+    m = _CLICK.match(t)
+    if m and not chained:
+        rest = m.group(1).strip().rstrip(".")
+        special = (r"^(?:here|now|there|this|it|all|cursor|mouse|at\b|right here)"
+                   r"|\btab$|\b(?:times?|twice|thrice)$"
+                   r"|\b(?:video|link|button|image|item|result|option|song|thumbnail)\s+in\b"
+                   r"|\b(?:image|picture|photo|icon|logo|thumbnail)\b")
+        first = rest.split()[0].lower() if rest else ""
+        grid = first in ORDINALS and re.search(r"\b(?:video|link|button|item|result|option|song)$", rest, re.I)
+        if rest and not grid and not re.search(special, rest, re.I):
+            occ = 1
+            if first in ORDINALS and len(rest.split()) > 1:
+                occ, rest = ORDINALS[first], rest.split(None, 1)[1]
+            if t.lower().startswith("select"):
+                return {"action": "select_word", "target": rest.lower()}
+            return {"action": "click_word", "target": rest.lower(), "occurrence": occ}
+    return None
+
+
 def parse_command(text, use_fallback=True):
+    verbatim = parse_verbatim(text) if text.strip().lower() != "select all" else None
+    if verbatim:
+        return verbatim
     debug_log(f"parse_command input: '{text}'")
     text_norm = normalize_command(text)
     debug_log(f"after normalize: '{text_norm}'")
@@ -3594,6 +3664,10 @@ def _parse_command_impl(t, text=None, use_fallback=True):
 
     if t in ("show learned", "list translations", "what have you learned"):
         return {"action": "show_translations", "target": ""}
+
+    if t in ("go to sleep", "sleep", "exit", "goodbye", "shutdown", "close all tabs") or \
+            re.match(r"^close (?:the |my )?(?:computer|pc|laptop|system)$", t):
+        return {"action": "unknown", "target": text}
 
     # ---- STOP (highest priority) ----
     if is_stop_command(t):
@@ -3853,9 +3927,10 @@ def _parse_command_impl(t, text=None, use_fallback=True):
         s_query = m_search_in.group(1).strip()
         s_where = m_search_in.group(2).strip()
         if s_where in APP_MAP:
-            open_app(s_where)
-            time.sleep(1.5)
-            return wrap({"action": "search", "target": s_query})
+            return {"action": "execute_plan", "target": text, "steps": [
+                {"type": "command", "command": f"open {s_where}", "raw": f"open {s_where}"},
+                {"type": "wait", "seconds": 2, "raw": "wait 2"},
+                {"type": "command", "command": f"search for {s_query}", "raw": f"search for {s_query}"}]}
         return wrap({"action": "search", "target": s_query})
 
     if t in APP_MAP:
@@ -4433,6 +4508,16 @@ def _clipboard_set(text):
         CF_UNICODETEXT = 13
         GMEM_MOVEABLE = 0x0002
         data = (text + "\0").encode("utf-16-le")
+        k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+        # without these, ctypes truncates 64-bit handles to 32 bits
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        k32.GlobalFree.argtypes = [ctypes.c_void_p]
+        u32.SetClipboardData.restype = ctypes.c_void_p
+        u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
         h = ctypes.windll.kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
         p = ctypes.windll.kernel32.GlobalLock(h)
         ctypes.memmove(p, data, len(data))
@@ -4707,13 +4792,20 @@ _DANGEROUS_COMBOS = {
 _CONFIRM_YES = ("yes", "yeah", "yep", "confirm", "do it", "sure", "go ahead", "okay", "ok")
 
 
+def is_yes(reply):
+    r = (reply or "").lower().replace("\u2019", "'")
+    if re.search(r"\b(no|not|dont|don't|cancel|stop|never)\b", r):
+        return False
+    return any(re.search(rf"\b{re.escape(w)}\b", r) for w in _CONFIRM_YES)
+
+
 def _confirm_destructive(keys):
     if frozenset(keys) not in _DANGEROUS_COMBOS:
         return True
     combo = " + ".join(keys)
     speak(f"This can close apps or delete things. Press {combo}? Say yes to confirm.")
     r = listen(timeout=6)
-    ok = bool(r) and any(w in r.lower() for w in _CONFIRM_YES)
+    ok = is_yes(r)
     if not ok:
         speak("Cancelled.")
     print(f"  [{'CONFIRM' if ok else 'CANCEL'}] destructive combo: {combo}"

@@ -264,6 +264,15 @@ try:
                      VK_MEDIA_PLAY, VK_MEDIA_NEXT, VK_MEDIA_PREV,
                      0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
 
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
     _WIN32_OK = True
     print("  [*] Win32 API initialized (64-bit safe)")
 
@@ -868,13 +877,13 @@ def _wake_ratio(tok):
 
 
 def _is_fuzzy_wake_token(tok):
-    """'relax', 'rolaks'... start with r, 4-8 chars, close to 'rolex'."""
+    """5-7 chars, starts with r, close to 'rolex' (relax, rowlex, rolux...)."""
     tok = tok.strip(".,!?;:'")
-    if not (4 <= len(tok) <= 8):
+    if not (5 <= len(tok) <= 7):
         return False
     if not tok.startswith("r"):
         return False
-    return _wake_ratio(tok) >= 0.78
+    return _wake_ratio(tok) >= 0.80
 
 AUTO_SLEEP_TIMEOUT = 300  # seconds of silence before auto-sleep (0 = never). Was 120.
 
@@ -1097,7 +1106,8 @@ def calibrate_noise_floor(seconds=0.45):
         print(f"  [*] Calibrating noise floor ({seconds}s)...")
         samples = int(MIC_SAMPLE_RATE * seconds)
         data = sd.rec(samples, samplerate=MIC_SAMPLE_RATE,
-                      channels=MIC_CHANNELS, dtype="int16")
+                      channels=MIC_CHANNELS, dtype="int16",
+                      device=MIC_DEVICE_IDX if MIC_DEVICE_IDX >= 0 else None)
         sd.wait()
         mono = _to_mono(data).astype(np.float32)
         chunk = int(MIC_SAMPLE_RATE * 0.05)
@@ -1134,15 +1144,18 @@ _speech_lock = threading.Lock()
 _tts_pending = 0                     # number of utterances still being spoken
 _tts_idle = threading.Event()        # set when nothing is speaking
 _tts_idle.set()
+_tts_failed = False                  # never queue into a dead TTS worker
 
 
 def _speech_worker():
-    global _tts_pending
+    global _tts_pending, _tts_failed
+    _com_ready = False
     try:
         import pythoncom
         pythoncom.CoInitialize()
-    except Exception:
-        pass
+        _com_ready = True
+    except Exception as e:
+        print(f"  [!] pythoncom/pywin32 missing - SAPI voice disabled: {e}")
 
     try:
         local_engine = pyttsx3.init()
@@ -1154,36 +1167,48 @@ def _speech_worker():
         local_engine.setProperty("rate", 190)
         local_engine.setProperty("volume", 0.9)
     except Exception as e:
-        print(f"  [!] TTS worker init failed: {e}")
+        print(f"  [!] TTS worker init failed (pip install pywin32 pyttsx3): {e}")
         with _speech_lock:
-            _tts_pending = 0             # avoid counter drift if init died on first speaks
-            _tts_idle.set()              # never leave callers blocked on wait_for_tts
+            _tts_failed = True
+            _tts_pending = 0
+            _tts_idle.set()
+        if _com_ready:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
         return
 
     while True:
         try:
             text = _speech_queue.get(timeout=60)
-            if text is None:
-                break
-            try:
-                local_engine.say(text)
-                local_engine.runAndWait()
-            except Exception as e:
-                print(f"  [!] TTS error: {e}")
-            finally:
-                with _speech_lock:
-                    _tts_pending -= 1
-                    if _tts_pending <= 0:
-                        _tts_pending = 0
-                        _tts_idle.set()
         except _queue.Empty:
             continue
+        if text is None:
+            break
+        try:
+            local_engine.say(text)
+            local_engine.runAndWait()
+        except Exception as e:
+            print(f"  [!] TTS error: {e}")
+        finally:
+            with _speech_lock:
+                _tts_pending = max(0, _tts_pending - 1)
+                if _tts_pending == 0:
+                    _tts_idle.set()
 
     try:
         local_engine.stop()
     except Exception:
         pass
     finally:
+        if _com_ready:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
         with _speech_lock:
             _tts_idle.set()
 
@@ -1191,16 +1216,22 @@ def _speech_worker():
 def _ensure_speech_thread():
     global _speech_thread
     with _speech_lock:
+        if _tts_failed:
+            return False
         if _speech_thread is None or not _speech_thread.is_alive():
             _speech_thread = threading.Thread(target=_speech_worker, daemon=True)
             _speech_thread.start()
+        return True
 
 
 def speak(text, wait=False):
     print(f"  [Rolex] {text}")
     global _tts_pending
-    _ensure_speech_thread()
+    if not _ensure_speech_thread():     # voice unavailable: never stall the mic
+        return
     with _speech_lock:
+        if _tts_failed:
+            return
         _tts_pending += 1
         _tts_idle.clear()
     _speech_queue.put(text)
@@ -1208,12 +1239,16 @@ def speak(text, wait=False):
         wait_for_tts()
 
 
-def wait_for_tts(timeout=6.0):
+def wait_for_tts(timeout=10.0):
     """Block until the engine has FINISHED speaking (not just drained queue)."""
+    global _tts_pending
     end = time.time() + timeout
     while not _tts_idle.wait(0.05):
         if time.time() > end:
-            print(f"  [!] Voice wait timed out after {timeout:.0f}s (TTS may be hung) - continuing")
+            print("  [!] Voice wait timed out - resetting TTS state")
+            with _speech_lock:
+                _tts_pending = 0
+                _tts_idle.set()
             return False
     return True
 
@@ -1268,6 +1303,7 @@ def record_audio(max_seconds=MAX_RECORD_SECONDS, skip_while_tts=False):
         stream = sd.InputStream(
             samplerate=MIC_SAMPLE_RATE, channels=MIC_CHANNELS,
             dtype="int16", blocksize=block_size,
+            device=MIC_DEVICE_IDX if MIC_DEVICE_IDX >= 0 else None,
         )
         stream.start()
         if skip_while_tts:
@@ -1276,7 +1312,7 @@ def record_audio(max_seconds=MAX_RECORD_SECONDS, skip_while_tts=False):
             # starting right as Rolex finishes got its first words clipped.
             t_start_wait = time.time()
             while not _tts_idle.is_set():
-                if time.time() - t_start_wait > 10:
+                if time.time() - t_start_wait > 2.0:     # was 10 s
                     print("  [!] TTS considered hung - recording anyway")
                     break
                 try:
@@ -1397,7 +1433,8 @@ def _vosk_transcribe(pcm16k):
     if _vosk_model is None:
         _vosk_model = vosk.Model(VOSK_DIR)
     r = vosk.KaldiRecognizer(_vosk_model, 16000)
-    r.AcceptWaveform(pcm16k)
+    for i in range(0, len(pcm16k), 4000):
+        r.AcceptWaveform(pcm16k[i:i + 4000])
     return json.loads(r.FinalResult()).get("text", "")
 
 
@@ -1420,6 +1457,10 @@ def transcribe(audio):
     if STT_ENGINE in ("auto", "sphinx"):
         engines.append("sphinx")
 
+    if _stt_fail_streak["n"] >= 2 and "google" in engines and len(engines) > 1:
+        engines.remove("google")
+        print("  [STT] Google unreachable twice - switching to offline engines")
+
     for engine in engines:
         try:
             if engine == "google":
@@ -1436,6 +1477,8 @@ def transcribe(audio):
             print(f"  [STT] {engine} unreachable ({e}) - streak={_stt_fail_streak['n']}")
             continue
         except Exception as e:
+            if engine == "google":
+                _stt_fail_streak["n"] += 1
             if engine == "sphinx":
                 if not _sphinx_hint_shown["done"]:
                     print("  [!] Offline STT unavailable - install once with:  pip install pocketsphinx")
@@ -5121,7 +5164,28 @@ def run_selftest():
     print("  Anything marked ?? would be the only ones that fall back to the LLM.\n")
 
 
+def check_critical_deps():
+    need = [("numpy", "numpy"), ("sounddevice", "sounddevice"),
+            ("speech_recognition", "SpeechRecognition"),
+            ("pyautogui", "pyautogui"), ("pyttsx3", "pyttsx3"),
+            ("win32com.client", "pywin32")]
+    missing = []
+    for mod, pkg in need:
+        try:
+            __import__(mod)
+        except Exception:
+            missing.append(pkg)
+    if missing:
+        print("\n  [FATAL] Missing required packages: " + ", ".join(missing))
+        print("  Fix: python -m pip install " + " ".join(missing))
+        print("  Then re-run: python astra_mini.py --check")
+        return False
+    return True
+
+
 def main():
+    if not check_critical_deps():          # <-- stops the deaf/dumb loop
+        return
     t_start = time.time()
     threading.Thread(target=_prewarm, daemon=True).start()   # imports/redis/ollama in background
     banner()
@@ -5138,10 +5202,11 @@ def main():
     print(f"  [*] Ready in {time.time() - t_start:.1f}s - mic is armed")
     print()
 
-    speak("Rolex ready.")
+    speak("Rolex ready.", wait=True)
 
     active = False
     last_command_time = time.time()
+    silent_streak = 0
 
     while True:
         try:
@@ -5151,7 +5216,14 @@ def main():
                 text = listen(timeout=10)
 
                 if not text:
+                    silent_streak += 1
+                    if silent_streak == 3:
+                        print("  [!] 3 turns with NO speech: check Windows default input device, "
+                              "mic volume, and STT engine (internet or offline model).")
+                    time.sleep(0.25)
                     continue
+
+                silent_streak = 0
 
                 if not has_wake(text):
                     print(f"  [Ignored - need wake word] \"{text}\"")
@@ -5186,7 +5258,7 @@ def main():
                         speak("Error running that")
                     print("  [ACTIVE] Ready for more commands")
                 else:
-                    speak("Yes?")
+                    speak("Yes?", wait=True)
                     print("  [WAKE] Now active")
 
             # ================== ACTIVE MODE ==================
@@ -5199,6 +5271,7 @@ def main():
 
                 sleep_timeout = get_auto_sleep_timeout()
                 if not text:
+                    silent_streak += 1
                     if sleep_timeout and time.time() - last_command_time > sleep_timeout:
                         active = False
                         speak("Going to sleep due to inactivity.")
@@ -5209,6 +5282,8 @@ def main():
                     else:
                         print("  [...] Silence. Still active (auto-sleep disabled).")
                     continue
+
+                silent_streak = 0
 
                 if sleep_timeout and time.time() - last_command_time > sleep_timeout:
                     active = False
@@ -5254,7 +5329,7 @@ def main():
                 if has_wake(text):
                     text = strip_wake(text)
                     if not text or len(text) < 2:
-                        speak("Yes?")
+                        speak("Yes?", wait=True)
                         last_command_time = time.time()
                         continue
 
